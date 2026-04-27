@@ -642,3 +642,202 @@ def create_multi_model_report(metrics_dict, save_path=None):
         print(f"\n多模型报告已保存至: {save_path}")
     
     return df
+
+
+def create_comprehensive_comparison(metrics_dict, baseline_model=None, save_path=None):
+    models = list(metrics_dict.keys())
+    metrics_list = ['MSE', 'RMSE', 'MAE', 'MAPE', 'R2']
+    
+    if baseline_model is None:
+        baseline_model = models[0]
+        print(f"警告: 未指定基准模型，默认使用第一个模型 '{baseline_model}' 作为基准")
+    elif baseline_model not in models:
+        raise ValueError(f"基准模型 '{baseline_model}' 不在模型列表中。可用模型: {models}")
+    
+    data = {'Metric': metrics_list}
+    
+    for model in models:
+        data[model] = [metrics_dict[model][m] for m in metrics_list]
+    
+    for model in models:
+        if model != baseline_model:
+            improvement_col = f'{model} vs {baseline_model} (%)'
+            improvements = []
+            
+            for metric_idx, metric_name in enumerate(metrics_list):
+                baseline_val = metrics_dict[baseline_model][metric_name]
+                model_val = metrics_dict[model][metric_name]
+                
+                if np.isnan(baseline_val) or np.isnan(model_val):
+                    improvements.append(np.nan)
+                    continue
+                
+                if abs(baseline_val) < 1e-10:
+                    if baseline_val == model_val:
+                        improvements.append(0.0)
+                    else:
+                        improvements.append(np.nan)
+                    continue
+                
+                if metric_name == 'R2':
+                    improvement = ((model_val - baseline_val) / abs(baseline_val)) * 100
+                else:
+                    improvement = ((baseline_val - model_val) / baseline_val) * 100
+                
+                improvements.append(improvement)
+            
+            data[improvement_col] = improvements
+    
+    df = pd.DataFrame(data)
+    
+    ranks = {}
+    for metric in metrics_list:
+        valid_mask = ~df[metric].isna()
+        if metric == 'R2':
+            rank_vals = df[metric].copy()
+            rank_vals[~valid_mask] = -np.inf
+            ranks[metric] = rank_vals.rank(ascending=False)
+        else:
+            rank_vals = df[metric].copy()
+            rank_vals[~valid_mask] = np.inf
+            ranks[metric] = rank_vals.rank(ascending=True)
+    
+    rank_df = pd.DataFrame(ranks)
+    avg_rank = rank_df.mean(axis=1)
+    df['Average Rank'] = avg_rank.values
+    
+    print("\n" + "="*120)
+    print("综合模型对比报告")
+    print("="*120)
+    print(f"基准模型: {baseline_model}")
+    print(f"对比模型: {[m for m in models if m != baseline_model]}")
+    print("-"*120)
+    
+    display_df = df.copy()
+    for col in display_df.columns:
+        if col != 'Metric':
+            display_df[col] = display_df[col].apply(
+                lambda x: 'NaN' if np.isnan(x) else f'{x:.4f}'
+            )
+    
+    print(display_df.to_string(index=False))
+    print("-"*120)
+    
+    print("\n模型综合排名 (平均排名越低越好):")
+    rank_summary = pd.DataFrame({
+        'Model': models,
+        'Average Rank': [avg_rank[models.index(m)] for m in models]
+    }).sort_values('Average Rank')
+    
+    for idx, row in enumerate(rank_summary.itertuples()):
+        marker = "★" if row.Model == baseline_model else "  "
+        print(f"  {marker} 第{idx+1}名: {row.Model} (平均排名 = {row._2:.2f})")
+    
+    improvement_cols = [c for c in df.columns if 'vs' in c]
+    if improvement_cols:
+        print("\n相对于基准模型的提升汇总:")
+        for imp_col in improvement_cols:
+            model_name = imp_col.split(' vs ')[0]
+            imp_values = []
+            
+            for metric_idx, metric_name in enumerate(metrics_list):
+                imp_val = df[imp_col].iloc[metric_idx]
+                if not np.isnan(imp_val):
+                    imp_values.append(imp_val)
+            
+            if imp_values:
+                avg_imp = np.mean(imp_values)
+                if avg_imp > 0:
+                    status = "✓ 提升"
+                elif avg_imp < 0:
+                    status = "✗ 下降"
+                else:
+                    status = "─ 持平"
+                print(f"  {model_name}: 平均提升 {avg_imp:+.2f}% ({status})")
+    
+    print("\n" + "="*120)
+    
+    if save_path:
+        df.to_csv(save_path, index=False, float_format='%.4f', na_rep='NaN')
+        print(f"综合对比报告已保存至: {save_path}")
+    
+    return df
+
+
+class ModelComparisonManager:
+    def __init__(self, baseline_model_name='Basic LSTM'):
+        self.baseline_model = baseline_model_name
+        self.metrics_dict = {}
+        self.histories_dict = {}
+        self.predictions_dict = {}
+        self.model_configs = {}
+        
+    def add_model(self, model_name, metrics, history=None, predictions=None, model_config=None):
+        self.metrics_dict[model_name] = metrics
+        if history is not None:
+            self.histories_dict[model_name] = history
+        if predictions is not None:
+            self.predictions_dict[model_name] = predictions
+        if model_config is not None:
+            self.model_configs[model_name] = model_config
+    
+    def set_baseline(self, model_name):
+        if model_name not in self.metrics_dict:
+            raise ValueError(f"模型 '{model_name}' 尚未添加。已添加的模型: {list(self.metrics_dict.keys())}")
+        self.baseline_model = model_name
+    
+    def get_attention_config(self, model_name):
+        if model_name in self.model_configs:
+            config = self.model_configs[model_name]
+            return {
+                'use_multi_head': config.get('use_multi_head', False),
+                'num_heads': config.get('num_heads', 1)
+            }
+        return {'use_multi_head': False, 'num_heads': 1}
+    
+    def generate_all_reports(self, y_true=None, output_dir='./results'):
+        import os
+        os.makedirs(output_dir, exist_ok=True)
+        
+        print("\n" + "="*120)
+        print("开始生成综合对比报告...")
+        print("="*120)
+        
+        print("\n1. 生成综合指标对比报告...")
+        comparison_df = create_comprehensive_comparison(
+            self.metrics_dict,
+            baseline_model=self.baseline_model,
+            save_path=os.path.join(output_dir, 'comprehensive_comparison.csv')
+        )
+        
+        print("\n2. 生成指标对比图...")
+        compare_models_metrics(
+            self.metrics_dict,
+            save_path=os.path.join(output_dir, 'metrics_comparison.png')
+        )
+        
+        plot_r2_comparison(
+            self.metrics_dict,
+            save_path=os.path.join(output_dir, 'r2_comparison.png')
+        )
+        
+        if self.histories_dict and len(self.histories_dict) > 1:
+            print("\n3. 生成训练历史对比图...")
+            compare_training_histories(
+                self.histories_dict,
+                save_path=os.path.join(output_dir, 'training_history_comparison.png')
+            )
+        
+        if y_true is not None and self.predictions_dict:
+            print("\n4. 生成预测结果对比图...")
+            compare_predictions(
+                y_true,
+                self.predictions_dict,
+                save_path=os.path.join(output_dir, 'predictions_comparison.png')
+            )
+        
+        print("\n" + "="*120)
+        print("所有报告生成完成!")
+        print("="*120)
+        
+        return comparison_df
