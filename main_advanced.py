@@ -322,24 +322,41 @@ def run_advanced_experiment(config):
     )
     
     print("对抗训练器初始化...")
+    print(f"  - 真实样本权重: 1.0, 假样本权重: 1.0 (系数相等)")
+    
     adv_trainer = AdversarialTrainer(
         gan_models,
         learning_rate_g=0.001,
         learning_rate_d=0.0005,
         lambda_adv=0.1,
-        lambda_cyc=0.5
+        lambda_cyc=0.5,
+        real_fake_weight_ratio=1.0
     )
+    
+    checkpoint_dir = os.path.join(config['output_dir'], 'adv_checkpoint')
+    best_checkpoint_dir = os.path.join(config['output_dir'], 'adv_best_checkpoint')
+    
+    start_epoch = 0
+    if config.get('resume_training', False) and os.path.exists(checkpoint_dir):
+        print(f"\n发现检查点，尝试加载继续训练...")
+        loaded_config = adv_trainer.load_checkpoint(checkpoint_dir)
+        if loaded_config:
+            start_epoch = loaded_config.get('epochs_completed', 0)
+            print(f"将从 epoch {start_epoch + 1} 继续训练")
     
     print("开始对抗训练...")
     print("  注意: 对抗训练可能需要更多轮次才能收敛")
+    print("  特性: 生成器和判别器权重 + 优化器状态都将被保存")
     
     best_val_loss = float('inf')
     patience_counter = 0
-    max_patience = 15
+    max_patience = config.get('early_stopping_patience', 15)
     
-    for epoch in range(config['epochs']):
+    for epoch in range(start_epoch, config['epochs']):
         epoch_g_losses = []
         epoch_d_losses = []
+        epoch_d_real_losses = []
+        epoch_d_fake_losses = []
         epoch_pred_losses = []
         
         for i in range(0, len(X_train), config['batch_size']):
@@ -352,10 +369,14 @@ def run_advanced_experiment(config):
             metrics = adv_trainer.train_step(batch_x, batch_y)
             epoch_g_losses.append(metrics['g_loss'].numpy())
             epoch_d_losses.append(metrics['d_loss'].numpy())
+            epoch_d_real_losses.append(metrics.get('d_loss_real', metrics['d_loss']).numpy())
+            epoch_d_fake_losses.append(metrics.get('d_loss_fake', metrics['d_loss']).numpy())
             epoch_pred_losses.append(metrics['pred_loss'].numpy())
         
         avg_g_loss = np.mean(epoch_g_losses)
         avg_d_loss = np.mean(epoch_d_losses)
+        avg_d_real_loss = np.mean(epoch_d_real_losses)
+        avg_d_fake_loss = np.mean(epoch_d_fake_losses)
         avg_pred_loss = np.mean(epoch_pred_losses)
         
         val_preds_scaled, _ = adv_trainer.predict(X_val)
@@ -364,27 +385,37 @@ def run_advanced_experiment(config):
         
         val_mse = np.mean((val_preds.flatten() - val_actual.flatten()) ** 2)
         
-        if (epoch + 1) % 5 == 0 or epoch == 0:
+        if (epoch + 1) % 5 == 0 or epoch == start_epoch:
             print(f"Epoch {epoch+1}/{config['epochs']} - "
-                  f"G_loss: {avg_g_loss:.4f}, D_loss: {avg_d_loss:.4f}, "
+                  f"G_loss: {avg_g_loss:.4f}, "
+                  f"D_loss: {avg_d_loss:.4f} (real: {avg_d_real_loss:.4f}, fake: {avg_d_fake_loss:.4f}), "
                   f"Pred_loss: {avg_pred_loss:.4f}, Val_MSE: {val_mse:.4f}")
+        
+        adv_trainer.epochs_completed = epoch + 1
+        adv_trainer.save_checkpoint(
+            checkpoint_dir,
+            epoch=epoch + 1,
+            val_loss=val_mse
+        )
         
         if val_mse < best_val_loss:
             best_val_loss = val_mse
             patience_counter = 0
-            gan_models['generator'].save_weights(
-                os.path.join(config['output_dir'], 'adv_generator_best.h5')
+            
+            adv_trainer.save_checkpoint(
+                best_checkpoint_dir,
+                epoch=epoch + 1,
+                val_loss=val_mse
             )
+            print(f"  [保存] 新的最佳模型已保存 (Val_MSE: {val_mse:.6f})")
         else:
             patience_counter += 1
             if patience_counter >= max_patience:
                 print(f"\n早停触发! 在 epoch {epoch+1}")
                 break
     
-    print("\n加载最佳对抗模型权重...")
-    gan_models['generator'].load_weights(
-        os.path.join(config['output_dir'], 'adv_generator_best.h5')
-    )
+    print(f"\n加载最佳对抗模型检查点...")
+    adv_trainer.load_checkpoint(best_checkpoint_dir)
     
     print("对抗模型预测...")
     adv_preds_scaled, generated_noise = adv_trainer.predict(X_test)
@@ -604,8 +635,14 @@ def run_advanced_experiment(config):
     print("  3. ✓ 市场状态识别: 自动划分牛/熊/震荡市")
     print("  4. ✓ 高级风控指标: Sharpe, Sortino, Calmar比率, 最大回撤")
     print("  5. ✓ 分阶段评估: 对比不同市场状态下的模型表现")
+    print("  6. ✓ 判别器损失均衡: 真假样本系数相等 (真实:1.0, 假样本:1.0)")
+    print("  7. ✓ 完整检查点保存: 生成器+判别器权重 + 优化器状态")
+    print("  8. ✓ 断点续训支持: 可从上次中断处继续训练")
+    print("  9. ✓ 多输出模型兼容: 支持字典格式的模型输出")
     
     print(f"\n所有结果已保存至: {os.path.abspath(config['output_dir'])}")
+    print(f"检查点目录: {os.path.join(config['output_dir'], 'adv_checkpoint')}")
+    print(f"最佳检查点: {os.path.join(config['output_dir'], 'adv_best_checkpoint')}")
     print("="*120)
     
     return {
@@ -648,7 +685,10 @@ def main():
         'window_sizes': [5, 10, 20, 30, 60],
         'mape_smooth_zero': True,
         'lambda_adv': 0.1,
-        'lambda_cyc': 0.5
+        'lambda_cyc': 0.5,
+        'real_fake_weight_ratio': 1.0,
+        'resume_training': False,
+        'early_stopping_patience': 15
     }
     
     results = run_advanced_experiment(config)

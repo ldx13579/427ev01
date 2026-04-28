@@ -153,11 +153,43 @@ def train_model(model, X_train, y_train, X_val, y_val,
 
 
 def predict_model(model, X_test, is_attention_model=False):
+    predictions = model.predict(X_test)
+    
     if is_attention_model:
-        predictions, attention_weights = model.predict(X_test)
-        return predictions, attention_weights
+        if isinstance(predictions, dict):
+            pred_key = None
+            weight_key = None
+            
+            for key in predictions.keys():
+                if 'prediction' in key.lower() or 'price' in key.lower():
+                    pred_key = key
+                elif 'attention' in key.lower() or 'weight' in key.lower():
+                    weight_key = key
+            
+            if pred_key is None:
+                pred_key = list(predictions.keys())[0]
+            if weight_key is None and len(predictions.keys()) > 1:
+                weight_key = list(predictions.keys())[1]
+            
+            pred_output = predictions[pred_key]
+            weight_output = predictions[weight_key] if weight_key is not None else None
+            
+            return pred_output, weight_output
+        
+        elif isinstance(predictions, (list, tuple)) and len(predictions) >= 2:
+            return predictions[0], predictions[1]
+        else:
+            return predictions, None
     else:
-        predictions = model.predict(X_test)
+        if isinstance(predictions, dict):
+            for key in predictions.keys():
+                if 'prediction' in key.lower() or 'price' in key.lower():
+                    return predictions[key]
+            return predictions[list(predictions.keys())[0]]
+        
+        elif isinstance(predictions, (list, tuple)):
+            return predictions[0]
+        
         return predictions
 
 

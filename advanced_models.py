@@ -1,5 +1,7 @@
 import numpy as np
 import tensorflow as tf
+import os
+from datetime import datetime
 from tensorflow.keras.models import Model, Sequential
 from tensorflow.keras.layers import (
     Input, LSTM, Dense, Dropout, Layer, Concatenate,
@@ -353,28 +355,53 @@ def build_simple_predictor_model(sequence_length, num_features,
     x = Dense(64, activation='relu')(x)
     x = Dropout(0.2)(x)
     x = Dense(32, activation='relu')(x)
-    outputs = Dense(1, activation='linear')(x)
-    
-    if temporal_weights is not None:
-        model = Model(inputs=inputs, outputs=[outputs, temporal_weights])
-    else:
-        model = Model(inputs=inputs, outputs=outputs)
+    outputs = Dense(1, activation='linear', name='price_prediction')(x)
     
     optimizer = Adam(learning_rate=learning_rate)
-    model.compile(optimizer=optimizer, loss='mse', metrics=['mae'])
+    
+    if temporal_weights is not None:
+        model = Model(
+            inputs=inputs, 
+            outputs={
+                'price_prediction': outputs,
+                'temporal_weights': temporal_weights
+            }
+        )
+        
+        model.compile(
+            optimizer=optimizer,
+            loss={
+                'price_prediction': 'mse',
+                'temporal_weights': lambda y_true, y_pred: 0.0
+            },
+            loss_weights={
+                'price_prediction': 1.0,
+                'temporal_weights': 0.0
+            },
+            metrics={
+                'price_prediction': ['mae']
+            }
+        )
+    else:
+        model = Model(inputs=inputs, outputs=outputs)
+        model.compile(optimizer=optimizer, loss='mse', metrics=['mae'])
     
     return model
 
 
 class AdversarialTrainer:
     def __init__(self, models, learning_rate_g=0.001, learning_rate_d=0.0005,
-                 lambda_adv=0.1, lambda_cyc=0.5):
+                 lambda_adv=0.1, lambda_cyc=0.5, real_fake_weight_ratio=1.0):
         self.generator = models['generator']
         self.discriminator = models['discriminator']
         self.combined = models['combined']
         
         self.lambda_adv = lambda_adv
         self.lambda_cyc = lambda_cyc
+        self.real_fake_weight_ratio = real_fake_weight_ratio
+        
+        self.learning_rate_g = learning_rate_g
+        self.learning_rate_d = learning_rate_d
         
         self.optimizer_g = Adam(learning_rate=learning_rate_g)
         self.optimizer_d = Adam(learning_rate=learning_rate_d)
@@ -384,11 +411,18 @@ class AdversarialTrainer:
         
         self.g_loss_tracker = tf.keras.metrics.Mean(name='g_loss')
         self.d_loss_tracker = tf.keras.metrics.Mean(name='d_loss')
+        self.d_loss_real_tracker = tf.keras.metrics.Mean(name='d_loss_real')
+        self.d_loss_fake_tracker = tf.keras.metrics.Mean(name='d_loss_fake')
         self.pred_loss_tracker = tf.keras.metrics.Mean(name='pred_loss')
+        
+        self.epochs_completed = 0
+        self.best_val_loss = float('inf')
         
     @property
     def metrics(self):
-        return [self.g_loss_tracker, self.d_loss_tracker, self.pred_loss_tracker]
+        return [self.g_loss_tracker, self.d_loss_tracker, 
+                self.d_loss_real_tracker, self.d_loss_fake_tracker,
+                self.pred_loss_tracker]
     
     @tf.function
     def train_step(self, x, y_true):
@@ -397,27 +431,25 @@ class AdversarialTrainer:
         valid = tf.ones((batch_size, 1))
         fake = tf.zeros((batch_size, 1))
         
+        pred_price, pred_price_original, gen_noise = self.generator(x, training=True)
+        augmented = x + gen_noise
+        
         with tf.GradientTape() as tape_d:
-            real_validity, fake_validity = self.discriminator(x, training=True)
-            
-            pred_price, pred_price_original, gen_noise = self.generator(x, training=True)
-            
-            augmented = x + gen_noise
+            real_validity, _ = self.discriminator(x, training=True)
             _, fake_validity_gen = self.discriminator(augmented, training=True)
             
             d_loss_real = self.bce_loss(valid, real_validity)
-            d_loss_fake = self.bce_loss(fake, fake_validity)
-            d_loss_fake_gen = self.bce_loss(fake, fake_validity_gen)
+            d_loss_fake = self.bce_loss(fake, fake_validity_gen)
             
-            d_loss = d_loss_real + 0.5 * (d_loss_fake + d_loss_fake_gen)
+            d_loss = self.real_fake_weight_ratio * d_loss_real + d_loss_fake
         
         grads_d = tape_d.gradient(d_loss, self.discriminator.trainable_variables)
         self.optimizer_d.apply_gradients(zip(grads_d, self.discriminator.trainable_variables))
         
         with tf.GradientTape() as tape_g:
             pred_price, pred_price_original, gen_noise = self.generator(x, training=True)
-            
             augmented = x + gen_noise
+            
             real_validity_g, fake_validity_g = self.discriminator(augmented, training=True)
             
             pred_loss = self.mse_loss(y_true, pred_price)
@@ -440,11 +472,15 @@ class AdversarialTrainer:
         
         self.g_loss_tracker.update_state(g_loss)
         self.d_loss_tracker.update_state(d_loss)
+        self.d_loss_real_tracker.update_state(d_loss_real)
+        self.d_loss_fake_tracker.update_state(d_loss_fake)
         self.pred_loss_tracker.update_state(pred_loss)
         
         return {
             'g_loss': self.g_loss_tracker.result(),
             'd_loss': self.d_loss_tracker.result(),
+            'd_loss_real': self.d_loss_real_tracker.result(),
+            'd_loss_fake': self.d_loss_fake_tracker.result(),
             'pred_loss': self.pred_loss_tracker.result()
         }
     
@@ -461,6 +497,125 @@ class AdversarialTrainer:
     def predict(self, x):
         pred_price, pred_price_original, gen_noise = self.generator(x, training=False)
         return pred_price, gen_noise
+    
+    def save_checkpoint(self, filepath, epoch=None, val_loss=None):
+        import json
+        
+        os.makedirs(filepath, exist_ok=True)
+        
+        generator_path = os.path.join(filepath, 'generator_weights.h5')
+        discriminator_path = os.path.join(filepath, 'discriminator_weights.h5')
+        
+        self.generator.save_weights(generator_path)
+        self.discriminator.save_weights(discriminator_path)
+        
+        optimizer_g_path = os.path.join(filepath, 'optimizer_g.npz')
+        optimizer_d_path = os.path.join(filepath, 'optimizer_d.npz')
+        
+        _save_optimizer_weights(self.optimizer_g, optimizer_g_path)
+        _save_optimizer_weights(self.optimizer_d, optimizer_d_path)
+        
+        config = {
+            'epochs_completed': epoch if epoch is not None else self.epochs_completed,
+            'best_val_loss': float(val_loss) if val_loss is not None else float(self.best_val_loss),
+            'learning_rate_g': self.learning_rate_g,
+            'learning_rate_d': self.learning_rate_d,
+            'lambda_adv': self.lambda_adv,
+            'lambda_cyc': self.lambda_cyc,
+            'real_fake_weight_ratio': self.real_fake_weight_ratio,
+            'saved_at': datetime.now().isoformat()
+        }
+        
+        config_path = os.path.join(filepath, 'trainer_config.json')
+        with open(config_path, 'w') as f:
+            json.dump(config, f, indent=2)
+        
+        return config
+    
+    def load_checkpoint(self, filepath):
+        import json
+        
+        generator_path = os.path.join(filepath, 'generator_weights.h5')
+        discriminator_path = os.path.join(filepath, 'discriminator_weights.h5')
+        
+        if os.path.exists(generator_path):
+            self.generator.load_weights(generator_path)
+            print(f"已加载生成器权重: {generator_path}")
+        else:
+            print(f"警告: 生成器权重文件不存在: {generator_path}")
+        
+        if os.path.exists(discriminator_path):
+            self.discriminator.load_weights(discriminator_path)
+            print(f"已加载判别器权重: {discriminator_path}")
+        else:
+            print(f"警告: 判别器权重文件不存在: {discriminator_path}")
+        
+        optimizer_g_path = os.path.join(filepath, 'optimizer_g.npz')
+        optimizer_d_path = os.path.join(filepath, 'optimizer_d.npz')
+        
+        if os.path.exists(optimizer_g_path):
+            _load_optimizer_weights(self.optimizer_g, optimizer_g_path)
+            print(f"已加载生成器优化器状态: {optimizer_g_path}")
+        
+        if os.path.exists(optimizer_d_path):
+            _load_optimizer_weights(self.optimizer_d, optimizer_d_path)
+            print(f"已加载判别器优化器状态: {optimizer_d_path}")
+        
+        config_path = os.path.join(filepath, 'trainer_config.json')
+        if os.path.exists(config_path):
+            with open(config_path, 'r') as f:
+                config = json.load(f)
+            
+            self.epochs_completed = config.get('epochs_completed', 0)
+            self.best_val_loss = config.get('best_val_loss', float('inf'))
+            
+            print(f"已恢复训练状态:")
+            print(f"  - 已完成轮数: {self.epochs_completed}")
+            print(f"  - 最佳验证损失: {self.best_val_loss:.6f}")
+            print(f"  - 保存时间: {config.get('saved_at', 'Unknown')}")
+            
+            return config
+        
+        return None
+
+
+def _save_optimizer_weights(optimizer, filepath):
+    if len(optimizer.variables()) == 0:
+        dummy_var = tf.Variable(0.0, dtype=tf.float32)
+        with tf.GradientTape() as tape:
+            loss = dummy_var * 2.0
+        grads = tape.gradient(loss, [dummy_var])
+        optimizer.apply_gradients(zip(grads, [dummy_var]))
+    
+    weights = optimizer.get_weights()
+    if weights:
+        np.savez(filepath, *weights)
+
+
+def _load_optimizer_weights(optimizer, filepath):
+    if not os.path.exists(filepath):
+        return False
+    
+    try:
+        data = np.load(filepath)
+        weights = [data[key] for key in sorted(data.files, key=lambda x: int(x.replace('arr_', '')))]
+        
+        if len(optimizer.variables()) == 0:
+            dummy_var = tf.Variable(0.0, dtype=tf.float32)
+            with tf.GradientTape() as tape:
+                loss = dummy_var * 2.0
+            grads = tape.gradient(loss, [dummy_var])
+            optimizer.apply_gradients(zip(grads, [dummy_var]))
+        
+        if len(weights) == len(optimizer.variables()):
+            optimizer.set_weights(weights)
+            return True
+        else:
+            print(f"警告: 优化器权重维度不匹配。预期 {len(optimizer.variables())}, 实际 {len(weights)}")
+            return False
+    except Exception as e:
+        print(f"加载优化器权重失败: {e}")
+        return False
 
 
 def calculate_sharpe_ratio(returns, risk_free_rate=0.0, periods=252):
