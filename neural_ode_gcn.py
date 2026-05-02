@@ -443,10 +443,57 @@ def build_neural_ode_gcn_model(
     
     model = Model(inputs=model_inputs, outputs=model_outputs)
     
-    def combined_loss(y_true, y_pred_dict):
-        mean = y_pred_dict['mean'] if isinstance(y_pred_dict, dict) else y_pred_dict[0]
-        std = y_pred_dict['std'] if isinstance(y_pred_dict, dict) else y_pred_dict[1]
-        quantiles = y_pred_dict['quantiles'] if isinstance(y_pred_dict, dict) else y_pred_dict[2]
+    def _extract_predictions(y_pred):
+        mean = None
+        std = None
+        quantiles = None
+        
+        if isinstance(y_pred, dict):
+            mean = y_pred.get('mean')
+            std = y_pred.get('std')
+            quantiles = y_pred.get('quantiles')
+            
+            if mean is None:
+                for key in y_pred.keys():
+                    if 'mean' in key.lower() or 'pred' in key.lower():
+                        mean = y_pred[key]
+                        break
+            
+            if std is None:
+                for key in y_pred.keys():
+                    if 'std' in key.lower() or 'sigma' in key.lower():
+                        std = y_pred[key]
+                        break
+            
+            if quantiles is None:
+                for key in y_pred.keys():
+                    if 'quantile' in key.lower():
+                        quantiles = y_pred[key]
+                        break
+        
+        elif isinstance(y_pred, (list, tuple)):
+            if len(y_pred) >= 1:
+                mean = y_pred[0]
+            if len(y_pred) >= 2:
+                std = y_pred[1]
+            if len(y_pred) >= 3:
+                quantiles = y_pred[2]
+        
+        else:
+            mean = y_pred
+            std = tf.ones_like(mean) * 0.01
+            quantiles = tf.stack([mean for _ in range(num_quantiles)], axis=-1)
+        
+        if std is None:
+            std = tf.ones_like(mean) * 0.01
+        
+        if quantiles is None:
+            quantiles = tf.stack([mean for _ in range(num_quantiles)], axis=-1)
+        
+        return mean, std, quantiles
+    
+    def combined_loss(y_true, y_pred):
+        mean, std, quantiles = _extract_predictions(y_pred)
         
         y_true_reshaped = tf.reshape(y_true, [-1, forecast_horizon])
         
@@ -456,8 +503,13 @@ def build_neural_ode_gcn_model(
         
         q_loss = 0.0
         quantile_values = np.linspace(0.1, 0.9, num_quantiles)
-        for i, q in enumerate(quantile_values):
-            q_loss += quantile_loss(y_true_reshaped, quantiles[:, :, i], q)
+        
+        if len(quantiles.shape) == 3:
+            for i, q in enumerate(quantile_values):
+                q_loss += quantile_loss(y_true_reshaped, quantiles[:, :, i], q)
+        elif len(quantiles.shape) == 2:
+            q_loss = quantile_loss(y_true_reshaped, quantiles, 0.5)
+        
         q_loss = q_loss / num_quantiles
         
         total_loss = mse_loss + 0.1 * nll_loss + 0.5 * q_loss
@@ -477,27 +529,62 @@ def build_neural_ode_gcn_model(
     return model
 
 
-def prepare_irregular_time_data(prices, dates, sequence_length=60):
+def prepare_irregular_time_data(prices, dates, sequence_length=60, use_trading_days=True):
     dates = pd.to_datetime(dates)
-    time_deltas = np.diff(dates.astype(np.int64) // 10**9)
-    time_deltas = np.insert(time_deltas, 0, time_deltas[0] if len(time_deltas) > 0 else 86400)
-    time_deltas = time_deltas / 86400.0
+    n_days = len(prices)
     
-    mask = np.ones(len(prices), dtype=np.float32)
+    if use_trading_days:
+        trading_day_deltas = np.ones(n_days, dtype=np.float32)
+        
+        if n_days > 1:
+            calendar_days_diff = np.diff(dates).astype('timedelta64[D]').astype(np.float32)
+            calendar_days_diff = np.insert(calendar_days_diff, 0, 1.0)
+            
+            for i in range(1, n_days):
+                if calendar_days_diff[i] > 1.5:
+                    actual_trading_days = 1.0
+                    
+                    start_date = dates[i-1]
+                    end_date = dates[i]
+                    
+                    trading_days_between = np.busday_count(
+                        start_date.date() + pd.Timedelta(days=1),
+                        end_date.date()
+                    )
+                    
+                    if trading_days_between > 0:
+                        actual_trading_days = trading_days_between + 1.0
+                    
+                    trading_day_deltas[i] = actual_trading_days
+                else:
+                    trading_day_deltas[i] = 1.0
+        
+        time_deltas = trading_day_deltas
+    else:
+        calendar_seconds = np.diff(dates.astype(np.int64) // 10**9)
+        time_deltas = np.insert(calendar_seconds, 0, calendar_seconds[0] if len(calendar_seconds) > 0 else 86400)
+        time_deltas = time_deltas / 86400.0
+    
+    mask = np.ones(n_days, dtype=np.float32)
+    
+    for i in range(n_days):
+        if np.isnan(time_deltas[i]):
+            mask[i] = 0.0
+            time_deltas[i] = 1.0
     
     X_features = []
     X_time_deltas = []
     X_masks = []
     
-    for i in range(sequence_length, len(prices)):
-        X_features.append(prices[i-sequence_length:i])
-        X_time_deltas.append(time_deltas[i-sequence_length:i])
-        X_masks.append(mask[i-sequence_length:i])
+    for i in range(sequence_length, n_days):
+        X_features.append(prices[i-sequence_length:i].copy())
+        X_time_deltas.append(time_deltas[i-sequence_length:i].copy())
+        X_masks.append(mask[i-sequence_length:i].copy())
     
     return {
-        'features': np.array(X_features),
-        'time_deltas': np.array(X_time_deltas),
-        'mask': np.array(X_masks)
+        'features': np.array(X_features, dtype=np.float32),
+        'time_deltas': np.array(X_time_deltas, dtype=np.float32),
+        'mask': np.array(X_masks, dtype=np.float32)
     }
 
 
@@ -505,18 +592,51 @@ def simulate_circuit_breaker_data(base_data, num_scenarios=10, volatility_factor
                                    sequence_length=60, forecast_horizon=5):
     scenarios = []
     
+    base_data_array = np.asarray(base_data)
+    original_shape = base_data_array.shape
+    
     for _ in range(num_scenarios):
-        data_copy = base_data.copy()
+        data_copy = np.copy(base_data_array)
         
-        num_days = len(data_copy)
-        crash_start = np.random.randint(sequence_length + 10, num_days - forecast_horizon - 10)
-        crash_duration = np.random.randint(3, 8)
+        num_samples = len(data_copy)
         
-        for day in range(crash_start, min(crash_start + crash_duration, num_days)):
+        if len(original_shape) == 3:
+            num_days = original_shape[1]
+            use_3d = True
+        else:
+            num_days = num_samples
+            use_3d = False
+        
+        min_idx = sequence_length + 10
+        max_idx = num_samples - forecast_horizon - 10
+        
+        if max_idx <= min_idx:
+            crash_start = min(num_samples // 2, num_samples - forecast_horizon - 5)
+            crash_duration = min(3, num_samples - crash_start - forecast_horizon)
+        else:
+            crash_start = np.random.randint(min_idx, max_idx)
+            crash_duration = np.random.randint(3, 8)
+        
+        if use_3d:
+            volatility = np.std(data_copy[:, :, 0]) * volatility_factor
+        else:
             volatility = np.std(data_copy[:, 0]) * volatility_factor
-            shock = np.random.normal(0, volatility, size=data_copy.shape[1])
-            shock[0] = shock[0] * 2.0
-            data_copy[day] = data_copy[day] + shock
+        
+        for sample_idx in range(crash_start, min(crash_start + crash_duration, num_samples)):
+            if use_3d:
+                feature_dim = data_copy.shape[-1]
+                for day_idx in range(data_copy.shape[1]):
+                    shock = np.random.normal(0, volatility, size=feature_dim)
+                    shock[0] = shock[0] * 2.0
+                    data_copy[sample_idx, day_idx] = data_copy[sample_idx, day_idx] + shock
+            else:
+                feature_dim = data_copy.shape[1] if len(data_copy.shape) > 1 else 1
+                if feature_dim > 1:
+                    shock = np.random.normal(0, volatility, size=feature_dim)
+                    shock[0] = shock[0] * 2.0
+                else:
+                    shock = np.random.normal(0, volatility * 2.0)
+                data_copy[sample_idx] = data_copy[sample_idx] + shock
         
         scenarios.append({
             'data': data_copy,
@@ -581,3 +701,40 @@ def create_adjacency_matrix(num_nodes=5, connection_prob=0.5):
     adj = adj.astype(np.float32)
     np.fill_diagonal(adj, 1.0)
     return adj
+
+
+def inverse_transform_close_scaled(scaled_data, scaler, forecast_horizon=1):
+    scaled_data = np.asarray(scaled_data)
+    
+    if scaled_data.ndim == 1:
+        scaled_data = scaled_data.reshape(-1, 1)
+    
+    if scaled_data.ndim == 2 and scaled_data.shape[1] == forecast_horizon:
+        result = np.zeros_like(scaled_data)
+        for i in range(forecast_horizon):
+            result[:, i] = scaler.inverse_transform(
+                scaled_data[:, i].reshape(-1, 1)
+            ).flatten()
+        return result
+    else:
+        return scaler.inverse_transform(scaled_data)
+
+
+def inverse_transform_single_column(scaled_data, scaler):
+    scaled_data = np.asarray(scaled_data)
+    
+    original_shape = scaled_data.shape
+    
+    if scaled_data.ndim > 2:
+        scaled_data = scaled_data.reshape(-1, 1)
+    elif scaled_data.ndim == 1:
+        scaled_data = scaled_data.reshape(-1, 1)
+    
+    inversed = scaler.inverse_transform(scaled_data)
+    
+    if len(original_shape) > 2:
+        inversed = inversed.reshape(original_shape)
+    elif len(original_shape) == 1:
+        inversed = inversed.flatten()
+    
+    return inversed

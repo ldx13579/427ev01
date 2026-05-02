@@ -23,7 +23,9 @@ from neural_ode_gcn import (
     calculate_volatility_error,
     evaluate_stability,
     build_synthetic_industry_nodes,
-    quantile_loss, gaussian_nll
+    quantile_loss, gaussian_nll,
+    inverse_transform_close_scaled,
+    inverse_transform_single_column
 )
 from train_evaluate import (
     calculate_metrics, print_metrics,
@@ -467,29 +469,30 @@ def run_neural_ode_experiment(config):
         )
     
     print("\n逆缩放预测值...")
-    y_test_actual = np.zeros_like(y_test_multi)
-    predictions_actual = np.zeros_like(predictions['mean'])
     
-    for i in range(config['forecast_horizon']):
-        y_test_actual[:, i] = inverse_transform_labels(
-            y_test_multi[:, i], data_loader.scaler_close
-        ).flatten()
-        
-        predictions_actual[:, i] = inverse_transform_labels(
-            predictions['mean'][:, i], data_loader.scaler_close
-        ).flatten()
+    y_test_actual = inverse_transform_close_scaled(
+        y_test_multi, 
+        data_loader.scaler_close, 
+        config['forecast_horizon']
+    )
     
-    predictions_lower = np.zeros_like(predictions['lower'])
-    predictions_upper = np.zeros_like(predictions['upper'])
+    predictions_actual = inverse_transform_close_scaled(
+        predictions['mean'], 
+        data_loader.scaler_close, 
+        config['forecast_horizon']
+    )
     
-    for i in range(config['forecast_horizon']):
-        predictions_lower[:, i] = inverse_transform_labels(
-            predictions['lower'][:, i], data_loader.scaler_close
-        ).flatten()
-        
-        predictions_upper[:, i] = inverse_transform_labels(
-            predictions['upper'][:, i], data_loader.scaler_close
-        ).flatten()
+    predictions_lower = inverse_transform_close_scaled(
+        predictions['lower'], 
+        data_loader.scaler_close, 
+        config['forecast_horizon']
+    )
+    
+    predictions_upper = inverse_transform_close_scaled(
+        predictions['upper'], 
+        data_loader.scaler_close, 
+        config['forecast_horizon']
+    )
     
     print("\n计算预测指标...")
     all_metrics = {}
